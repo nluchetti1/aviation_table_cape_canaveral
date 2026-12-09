@@ -2041,11 +2041,80 @@ def compute_profile_variables(profile_layers):
     # Clamp the diagnosed top into a sane AGL band
     ml_top_ft = max(sfc_hght + MIN_ML_TOP_FT, min(ml_top_ft, sfc_hght + MAX_ML_TOP_FT))
 
-    ml_winds = [l["sknt"] for l in profile_layers if l["hght"] <= ml_top_ft]
-    if not ml_winds:                       # degenerate guard: at least use the surface layer
-        ml_winds = [profile_layers[0]["sknt"]]
-    mean_wind = sum(ml_winds) / len(ml_winds)
-    max_pbl = max(ml_winds)
+    # PBL Mom Mean / Max follow the BUFKIT momentum-transfer method (same as the Space Coast
+    # skew-T viewer), NOT the theta+1.5 K depth above, which stays for the cool-season panel:
+    #   * Lift the surface parcel dry-adiabatically; the mixed-layer top is where the
+    #     environment's theta first exceeds the surface theta, interpolated in ln(p) between
+    #     the bracketing levels. No tolerance, no 1,000 ft floor.
+    #   * Max = strongest wind from the surface up to that top, counting the wind
+    #     interpolated AT the top. The first stable level above the top is excluded: including
+    #     it (the old code did) always picked up the faster wind inside the inversion and read
+    #     4-8 kt high against BUFKIT.
+    #   * Mean = vector mean of those same winds (BUFKIT's mixed-layer mean wind).
+    #   * No mixed layer (stable from the surface, or under 5 mb deep): nothing from aloft
+    #     mixes down, so both columns report the surface wind.
+    def _uv(l):
+        if l.get("u") is not None and l.get("v") is not None:
+            return l["u"], l["v"]
+        spd, d = l.get("sknt"), l.get("drct")
+        if spd is None:
+            return None
+        if d is None:
+            return None
+        return (-spd * math.sin(math.radians(d)), -spd * math.cos(math.radians(d)))
+
+    def _excess(l):
+        return _theta_k(l) - sfc_theta
+
+    _mt_top_p, _mt_i = None, None
+    _mt_ceiling_ft = sfc_hght + MAX_ML_TOP_FT      # runaway guard, as above
+    for _i in range(len(profile_layers) - 1):
+        _a, _b = profile_layers[_i], profile_layers[_i + 1]
+        if _b["hght"] > _mt_ceiling_ft:
+            _mt_top_p, _mt_i = _a["pres"], _i       # never found a stable level below the guard
+            break
+        _d0, _d1 = _excess(_a), _excess(_b)
+        if _d1 > 0:
+            if _d0 >= 0:
+                _mt_top_p = _a["pres"]
+            else:
+                _f = -_d0 / (_d1 - _d0)
+                _mt_top_p = math.exp(math.log(_a["pres"]) + _f * (math.log(_b["pres"]) - math.log(_a["pres"])))
+            _mt_i = _i
+            break
+
+    _sfc = profile_layers[0]
+    _mt_winds = []                                  # (speed, u, v); u/v None if no direction
+    if _mt_top_p is not None and _sfc["pres"] - _mt_top_p >= 5.0:
+        for _l in profile_layers[:_mt_i + 1]:
+            if _l.get("sknt") is None:
+                continue
+            _c = _uv(_l)
+            _mt_winds.append((_l["sknt"], _c[0] if _c else None, _c[1] if _c else None))
+        # Wind interpolated (in ln p) to the mixed-layer top.
+        _a, _b = profile_layers[_mt_i], profile_layers[_mt_i + 1]
+        if _mt_top_p < _a["pres"] and _a.get("sknt") is not None and _b.get("sknt") is not None:
+            _f = math.log(_mt_top_p / _a["pres"]) / math.log(_b["pres"] / _a["pres"])
+            _ca, _cb = _uv(_a), _uv(_b)
+            if _ca and _cb:
+                _ut = _ca[0] + _f * (_cb[0] - _ca[0])
+                _vt = _ca[1] + _f * (_cb[1] - _ca[1])
+                _mt_winds.append((math.hypot(_ut, _vt), _ut, _vt))
+            else:
+                _mt_winds.append((_a["sknt"] + _f * (_b["sknt"] - _a["sknt"]), None, None))
+    if not _mt_winds and _sfc.get("sknt") is not None:   # no mixed layer: surface wind
+        _c = _uv(_sfc)
+        _mt_winds = [(_sfc["sknt"], _c[0] if _c else None, _c[1] if _c else None)]
+    if not _mt_winds:
+        _mt_winds = [(0.0, 0.0, 0.0)]
+
+    max_pbl = max(w[0] for w in _mt_winds)
+    if all(w[1] is not None for w in _mt_winds):
+        _mu = sum(w[1] for w in _mt_winds) / len(_mt_winds)
+        _mv = sum(w[2] for w in _mt_winds) / len(_mt_winds)
+        mean_wind = math.hypot(_mu, _mv)
+    else:                                            # a level without direction: scalar mean
+        mean_wind = sum(w[0] for w in _mt_winds) / len(_mt_winds)
 
     sfc_depr = profile_layers[0]["depr"] if profile_layers else 10.0
     vis = 0.25 if sfc_depr <= 0.5 else (1.0 if sfc_depr <= 1.0 else (3.0 if sfc_depr <= 2.0 else 10.0))
